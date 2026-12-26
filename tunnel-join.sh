@@ -14,10 +14,47 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/tunnel-preflight.sh"
 
 # ---------------------------------------------------------------------------
-# Arguments
+# Arguments and strict input/environment validation
 # ---------------------------------------------------------------------------
 RELAY_ENDPOINT="${1:?Usage: tunnel-join.sh <relay-endpoint:port> <relay-public-key>}"
 RELAY_PUBLIC_KEY="${2:?Usage: tunnel-join.sh <relay-endpoint:port> <relay-public-key>}"
+
+if ! [[ "$RELAY_ENDPOINT" =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ ]]; then
+    log_error "Invalid relay endpoint '${RELAY_ENDPOINT}': expected host:port"
+    exit 2
+fi
+_endpoint_port="${RELAY_ENDPOINT##*:}"
+if (( _endpoint_port < 1 || _endpoint_port > 65535 )); then
+    log_error "Invalid relay endpoint port '${_endpoint_port}': must be 1-65535"
+    exit 2
+fi
+unset _endpoint_port
+
+if ! [[ "$RELAY_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+    log_error "Invalid WireGuard relay public key format"
+    exit 2
+fi
+
+if ! [[ "$TUNNEL_INTERFACE" =~ ^[A-Za-z0-9_-]{1,15}$ ]]; then
+    log_error "Invalid TUNNEL_INTERFACE '${TUNNEL_INTERFACE}'"
+    exit 2
+fi
+if ! [[ "$TUNNEL_SERVER_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    log_error "Invalid TUNNEL_SERVER_IP '${TUNNEL_SERVER_IP}'"
+    exit 2
+fi
+if ! [[ "$TUNNEL_RELAY_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    log_error "Invalid TUNNEL_RELAY_IP '${TUNNEL_RELAY_IP}'"
+    exit 2
+fi
+if ! [[ "$TUNNEL_PORT" =~ ^[0-9]{1,5}$ ]] || (( TUNNEL_PORT < 1 || TUNNEL_PORT > 65535 )); then
+    log_error "Invalid TUNNEL_PORT '${TUNNEL_PORT}': must be 1-65535"
+    exit 2
+fi
+if ! [[ "$TUNNEL_SUBNET" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; then
+    log_error "Invalid TUNNEL_SUBNET '${TUNNEL_SUBNET}'"
+    exit 2
+fi
 
 log_info "Joining tunnel relay at $RELAY_ENDPOINT"
 

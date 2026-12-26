@@ -382,7 +382,18 @@ _apply_firewall_rules() {
             iptables -A "${chain}" -s "${subnet}" -p tcp --dport "${port}" -j ACCEPT
             iptables -A "${chain}" -p tcp --dport "${port}" -j DROP
             iptables -A INPUT -j "${chain}"
-            log_success "Firewall rules applied for '${name}' (iptables, port ${port})"
+
+            # Drop IPv6 traffic to the tunnel service port when ip6tables exists
+            # because IPv4-only iptables leaves dual-stack sockets exposed on IPv6.
+            if command -v ip6tables &>/dev/null; then
+                ip6tables -D INPUT -j "${chain}" 2>/dev/null || true
+                ip6tables -F "${chain}" 2>/dev/null || true
+                ip6tables -X "${chain}" 2>/dev/null || true
+                ip6tables -N "${chain}"
+                ip6tables -A "${chain}" -p tcp --dport "${port}" -j DROP
+                ip6tables -A INPUT -j "${chain}"
+            fi
+            log_success "Firewall rules applied for '${name}' (iptables/ip6tables, port ${port})"
             ;;
         none)
             log_warn "No firewall rules applied. Port ${port} relies on Caddy bind address for protection."
@@ -410,7 +421,12 @@ _remove_firewall_rules() {
             iptables -D INPUT -j "${chain}" 2>/dev/null || true
             iptables -F "${chain}" 2>/dev/null || true
             iptables -X "${chain}" 2>/dev/null || true
-            log_info "Firewall rules removed for '${name}' (iptables)"
+            if command -v ip6tables &>/dev/null; then
+                ip6tables -D INPUT -j "${chain}" 2>/dev/null || true
+                ip6tables -F "${chain}" 2>/dev/null || true
+                ip6tables -X "${chain}" 2>/dev/null || true
+            fi
+            log_info "Firewall rules removed for '${name}' (iptables/ip6tables)"
             ;;
         none)
             ;;

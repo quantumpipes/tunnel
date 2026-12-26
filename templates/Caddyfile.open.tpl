@@ -11,9 +11,10 @@
 }
 
 ${LISTEN_IP}:${LISTEN_PORT} {
+	bind ${LISTEN_IP}
 	tls ${TLS_CERT} ${TLS_KEY} {
 		protocols tls1.3 tls1.3
-		curves x25519mlkem768 x25519
+		curves x25519mlkem768
 	}
 
 	reverse_proxy ${UPSTREAM} {

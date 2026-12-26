@@ -189,17 +189,23 @@ teardown() {
     [[ "$output" == *"/etc/wireguard/wg1.conf"* ]]
 }
 
-@test "setup-relay --generate-script saves relay keypair to config dir" {
-    bash "$SCRIPTS_DIR/tunnel-setup-relay.sh" --generate-script >/dev/null 2>&1
-    [ -f "$TUNNEL_CONFIG_DIR/relay.key" ]
-    [ -f "$TUNNEL_CONFIG_DIR/relay.pub" ]
+@test "setup-relay --generate-script generates relay keypair on host instead of locally" {
+    run bash "$SCRIPTS_DIR/tunnel-setup-relay.sh" --generate-script
+    [ "$status" -eq 0 ]
+    [ ! -f "$TUNNEL_CONFIG_DIR/relay.key" ]
+    [[ "$output" == *"wg genkey"* ]]
+    [[ "$output" != *"RELAY_PRIVATE_KEY"* ]]
 }
 
-@test "setup-relay --generate-script relay.key has 600 permissions" {
-    bash "$SCRIPTS_DIR/tunnel-setup-relay.sh" --generate-script >/dev/null 2>&1
-    local perms
-    perms="$(stat -c '%a' "$TUNNEL_CONFIG_DIR/relay.key")"
-    [ "$perms" = "600" ]
+@test "setup-relay uses sha256 ssh-keygen fingerprint instead of md5" {
+    ! grep -q -- "-E md5" "$SCRIPTS_DIR/tunnel-setup-relay.sh"
+    grep -q -- "-E sha256" "$SCRIPTS_DIR/tunnel-setup-relay.sh"
+}
+
+@test "setup-relay scopes FORWARD iptables rules to TUNNEL_SUBNET" {
+    run bash "$SCRIPTS_DIR/tunnel-setup-relay.sh" --generate-script
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"-s 10.8.0.0/24 -d 10.8.0.0/24 -j ACCEPT"* ]]
 }
 
 @test "setup-relay --generate-script includes relay public key in output" {
@@ -324,12 +330,9 @@ teardown() {
     [[ "$output" == *"wg-quick"* ]] || [[ "$output" == *"Required command"* ]]
 }
 
-@test "setup-relay --provider=local generates relay keypair before failing" {
-    # Even though it fails (no /etc/wireguard), it should generate the keypair first
+@test "setup-relay --provider=local generates keypair on host (not in argv/user_data)" {
     run bash "$SCRIPTS_DIR/tunnel-setup-relay.sh" --provider=local
-    # The script generates keys before piping setup script
-    [ -f "$TUNNEL_CONFIG_DIR/relay.key" ]
-    [ -f "$TUNNEL_CONFIG_DIR/relay.pub" ]
+    [ ! -f "$TUNNEL_CONFIG_DIR/relay.key" ]
 }
 
 # ---------------------------------------------------------------------------

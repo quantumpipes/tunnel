@@ -70,22 +70,32 @@ if [[ -z "$PROVIDER" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Generate relay keypair (shared across all providers)
+# Validate relay environment parameters before embedding in setup scripts
 # ---------------------------------------------------------------------------
-set_safe_umask
-keypair="$(wg_genkeypair)"
-RELAY_PRIVATE_KEY="${keypair%% *}"
-RELAY_PUBLIC_KEY="${keypair##* }"
+if ! [[ "$TUNNEL_INTERFACE" =~ ^[A-Za-z0-9_-]{1,15}$ ]]; then
+    log_error "Invalid TUNNEL_INTERFACE '${TUNNEL_INTERFACE}'"
+    exit 2
+fi
+if ! [[ "$TUNNEL_RELAY_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    log_error "Invalid TUNNEL_RELAY_IP '${TUNNEL_RELAY_IP}'"
+    exit 2
+fi
+if ! [[ "$TUNNEL_PORT" =~ ^[0-9]{1,5}$ ]] || (( TUNNEL_PORT < 1 || TUNNEL_PORT > 65535 )); then
+    log_error "Invalid TUNNEL_PORT '${TUNNEL_PORT}': must be 1-65535"
+    exit 2
+fi
+if ! [[ "$TUNNEL_SUBNET" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]; then
+    log_error "Invalid TUNNEL_SUBNET '${TUNNEL_SUBNET}'"
+    exit 2
+fi
 
 config_dir="$(ensure_config_dir)"
-printf '%s\n' "$RELAY_PRIVATE_KEY" > "${config_dir}/relay.key"
-chmod 600 "${config_dir}/relay.key"
-printf '%s\n' "$RELAY_PUBLIC_KEY" > "${config_dir}/relay.pub"
-
-log_info "Relay keypair generated"
 
 # ---------------------------------------------------------------------------
 # Build the setup script (used by all providers)
+# WireGuard relay keys are generated on the relay host itself rather than on
+# the operator machine because passing a private key through argv or cloud-init
+# user_data exposes it via process listings and cloud IMDS metadata endpoints.
 # ---------------------------------------------------------------------------
 _build_setup_script() {
     cat <<SETUP_SCRIPT
@@ -112,17 +122,27 @@ else
     exit 1
 fi
 
-echo "[2/6] Writing WireGuard config..."
+echo "[2/6] Generating relay keypair on host and writing WireGuard config..."
 umask 077
-cat > /etc/wireguard/${TUNNEL_INTERFACE}.conf <<'WGCONF'
+mkdir -p /etc/qp-tunnel
+chmod 700 /etc/qp-tunnel
+RELAY_PRIV_KEY="\$(wg genkey)"
+RELAY_PUB_KEY="\$(printf '%s' "\$RELAY_PRIV_KEY" | wg pubkey)"
+printf '%s\n' "\$RELAY_PRIV_KEY" > /etc/qp-tunnel/relay.key
+chmod 600 /etc/qp-tunnel/relay.key
+printf '%s\n' "\$RELAY_PUB_KEY" > /etc/qp-tunnel/relay.pub
+chmod 644 /etc/qp-tunnel/relay.pub
+
+cat > /etc/wireguard/${TUNNEL_INTERFACE}.conf <<WGCONF
 [Interface]
-PrivateKey = ${RELAY_PRIVATE_KEY}
+PrivateKey = \${RELAY_PRIV_KEY}
 Address = ${TUNNEL_RELAY_IP}/24
 ListenPort = ${TUNNEL_PORT}
 SaveConfig = true
-PostUp = iptables -A FORWARD -i ${TUNNEL_INTERFACE} -j ACCEPT; iptables -t nat -A POSTROUTING -o \$(ip route show default | awk '/default/ {print \$5}' | head -1) -j MASQUERADE
-PostDown = iptables -D FORWARD -i ${TUNNEL_INTERFACE} -j ACCEPT; iptables -t nat -D POSTROUTING -o \$(ip route show default | awk '/default/ {print \$5}' | head -1) -j MASQUERADE
+PostUp = iptables -A FORWARD -i ${TUNNEL_INTERFACE} -s ${TUNNEL_SUBNET} -d ${TUNNEL_SUBNET} -j ACCEPT; iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -t nat -A POSTROUTING -s ${TUNNEL_SUBNET} -o \$(ip route show default | awk '/default/ {print \$5}' | head -1) -j MASQUERADE
+PostDown = iptables -D FORWARD -i ${TUNNEL_INTERFACE} -s ${TUNNEL_SUBNET} -d ${TUNNEL_SUBNET} -j ACCEPT; iptables -D FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -t nat -D POSTROUTING -s ${TUNNEL_SUBNET} -o \$(ip route show default | awk '/default/ {print \$5}' | head -1) -j MASQUERADE
 WGCONF
+unset RELAY_PRIV_KEY
 chmod 600 /etc/wireguard/${TUNNEL_INTERFACE}.conf
 
 echo "[3/6] Enabling IP forwarding..."
@@ -150,7 +170,7 @@ echo ""
 echo "Relay is running."
 echo "  Tunnel IP: ${TUNNEL_RELAY_IP}"
 echo "  Port: ${TUNNEL_PORT}"
-echo "  Public Key: ${RELAY_PUBLIC_KEY}"
+echo "  Public Key: \${RELAY_PUB_KEY}"
 SETUP_SCRIPT
 }
 
@@ -172,8 +192,14 @@ if [[ "$PROVIDER" == "local" ]]; then
     log_info "Configuring this machine as the tunnel relay"
     require_cmd wg wg-quick
 
-    # Run the setup script locally
+    # Run the setup script locally (generates keypair on this host)
     _build_setup_script | bash
+
+    RELAY_PUBLIC_KEY="$(cat /etc/qp-tunnel/relay.pub 2>/dev/null || true)"
+    if [[ -n "$RELAY_PUBLIC_KEY" ]]; then
+        printf '%s\n' "$RELAY_PUBLIC_KEY" > "${config_dir}/relay.pub"
+        chmod 644 "${config_dir}/relay.pub"
+    fi
 
     # Determine public IP. Air-gap posture (M17): do NOT leak the operator's
     # public IP to third-party echo services by default. Require RELAY_HOST to
@@ -224,6 +250,14 @@ if [[ "$PROVIDER" == "ssh" ]]; then
         log_error "RELAY_HOST required for --provider=ssh. Use --host=IP or export RELAY_HOST=IP"
         exit 1
     fi
+    if ! [[ "$RELAY_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        log_error "Invalid RELAY_HOST '${RELAY_HOST}'"
+        exit 2
+    fi
+    if ! [[ "$RELAY_SSH_USER" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+        log_error "Invalid RELAY_SSH_USER '${RELAY_SSH_USER}'"
+        exit 2
+    fi
 
     log_info "Configuring relay on $RELAY_HOST via SSH (user: $RELAY_SSH_USER)"
     require_cmd ssh
@@ -248,9 +282,17 @@ if [[ "$PROVIDER" == "ssh" ]]; then
         exit 1
     fi
 
-    # Run the setup script on the remote server
-    _build_setup_script | ssh "${_ssh_strict_opts[@]}" \
+    # Run the setup script on the remote server (keypair generated remotely)
+    _build_setup_script | ssh "${_ssh_strict_opts[@]}" -- \
         "${RELAY_SSH_USER}@${RELAY_HOST}" bash
+    RELAY_PUBLIC_KEY="$(ssh "${_ssh_strict_opts[@]}" -- \
+        "${RELAY_SSH_USER}@${RELAY_HOST}" cat /etc/qp-tunnel/relay.pub 2>/dev/null || true)"
+    if [[ -n "$RELAY_PUBLIC_KEY" && "$RELAY_PUBLIC_KEY" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then
+        printf '%s\n' "$RELAY_PUBLIC_KEY" > "${config_dir}/relay.pub"
+        chmod 644 "${config_dir}/relay.pub"
+    else
+        RELAY_PUBLIC_KEY="PENDING_ON_RELAY"
+    fi
     [[ -n "$_ssh_known_hosts" ]] && rm -f "$_ssh_known_hosts"
 
     RELAY_ENDPOINT="${RELAY_HOST}:${TUNNEL_PORT}"
@@ -316,33 +358,38 @@ if [[ "$PROVIDER" == "digitalocean" ]]; then
     fi
 
     SSH_KEY_CONTENT="$(cat "$SSH_KEY_PUB")"
-    SSH_KEY_FINGERPRINT="$(ssh-keygen -lf "$SSH_KEY_PUB" -E md5 | awk '{print $2}' | sed 's/MD5://')"
+    SSH_KEY_BODY="$(printf '%s\n' "$SSH_KEY_CONTENT" | awk '{print $1" "$2}')"
+    SSH_KEY_FINGERPRINT="$(ssh-keygen -lf "$SSH_KEY_PUB" -E sha256 | awk '{print $2}')"
 
     log_info "SSH key fingerprint: $SSH_KEY_FINGERPRINT"
 
     DROPLET_TAG="${TUNNEL_APP_NAME}-tunnel"
     SSH_KEY_NAME="${TUNNEL_APP_NAME}-tunnel"
 
+    DO_SSH_KEY_ID=""
     if [[ "$USE_DOCTL" == "true" ]]; then
-        if ! doctl compute ssh-key get "$SSH_KEY_FINGERPRINT" &>/dev/null; then
-            doctl compute ssh-key create "$SSH_KEY_NAME" --public-key "$SSH_KEY_CONTENT"
+        DO_SSH_KEY_ID="$(doctl compute ssh-key list --format ID,PublicKey --no-header | awk -v k="$SSH_KEY_BODY" '$2" "$3 == k {print $1; exit}' || true)"
+        if [[ -z "$DO_SSH_KEY_ID" ]]; then
+            DO_SSH_KEY_ID="$(doctl compute ssh-key create "$SSH_KEY_NAME" --public-key "$SSH_KEY_CONTENT" --format ID --no-header)"
             log_info "SSH key uploaded to DigitalOcean"
         fi
     else
         existing_keys="$(curl -sS -H "Authorization: Bearer ${DO_API_TOKEN}" \
             "https://api.digitalocean.com/v2/account/keys")"
-        if ! echo "$existing_keys" | jq -e --arg fp "$SSH_KEY_FINGERPRINT" \
-            '.ssh_keys[] | select(.fingerprint == $fp)' &>/dev/null; then
-            curl -sS -X POST -H "Authorization: Bearer ${DO_API_TOKEN}" \
+        DO_SSH_KEY_ID="$(echo "$existing_keys" | jq -r --arg body "$SSH_KEY_BODY" \
+            '[.ssh_keys[] | select((.public_key | split(" ") | .[0:2] | join(" ")) == $body) | .id][0] // empty')"
+        if [[ -z "$DO_SSH_KEY_ID" ]]; then
+            DO_SSH_KEY_ID="$(curl -sS -X POST -H "Authorization: Bearer ${DO_API_TOKEN}" \
                 -H "Content-Type: application/json" \
                 -d "$(jq -cn --arg name "$SSH_KEY_NAME" --arg key "$SSH_KEY_CONTENT" \
                     '{"name":$name,"public_key":$key}')" \
-                "https://api.digitalocean.com/v2/account/keys" >/dev/null
+                "https://api.digitalocean.com/v2/account/keys" | jq -r '.ssh_key.id')"
             log_info "SSH key uploaded to DigitalOcean"
         fi
     fi
 
-    # Create cloud-init user data
+    # Create cloud-init user data (generates WireGuard keypair on the Droplet;
+    # never embeds a private key in argv or IMDS user_data).
     CLOUD_INIT="$(_build_setup_script)"
 
     # Create Droplet
@@ -354,7 +401,7 @@ if [[ "$PROVIDER" == "digitalocean" ]]; then
             --region "$TUNNEL_DO_REGION" \
             --size "$TUNNEL_DO_SIZE" \
             --image "ubuntu-24-04-x64" \
-            --ssh-keys "$SSH_KEY_FINGERPRINT" \
+            --ssh-keys "$DO_SSH_KEY_ID" \
             --user-data "$CLOUD_INIT" \
             --tag-name "$DROPLET_TAG" \
             --wait \
@@ -370,7 +417,7 @@ if [[ "$PROVIDER" == "digitalocean" ]]; then
                 --arg region "$TUNNEL_DO_REGION" \
                 --arg size "$TUNNEL_DO_SIZE" \
                 --arg image "ubuntu-24-04-x64" \
-                --arg fp "$SSH_KEY_FINGERPRINT" \
+                --argjson kid "$DO_SSH_KEY_ID" \
                 --arg ud "$CLOUD_INIT" \
                 --arg tag "$DROPLET_TAG" \
                 '{
@@ -378,7 +425,7 @@ if [[ "$PROVIDER" == "digitalocean" ]]; then
                     "region": $region,
                     "size": $size,
                     "image": $image,
-                    "ssh_keys": [$fp],
+                    "ssh_keys": [$kid],
                     "user_data": $ud,
                     "tags": [$tag]
                 }')" \
@@ -412,7 +459,10 @@ if [[ "$PROVIDER" == "digitalocean" ]]; then
     fi
 
     RELAY_ENDPOINT="${DROPLET_IP}:${TUNNEL_PORT}"
+    RELAY_PUBLIC_KEY="PENDING_ON_DROPLET"
     log_success "Droplet ready: $DROPLET_IP"
+    log_info "Relay keypair is generated on-Droplet; retrieve the public key after cloud-init completes:"
+    log_info "  ssh -- root@${DROPLET_IP} cat /etc/qp-tunnel/relay.pub"
 
     # Save relay info
     registry_set_relay "$RELAY_ENDPOINT" "$RELAY_PUBLIC_KEY" "${TUNNEL_RELAY_IP}"

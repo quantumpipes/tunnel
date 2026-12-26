@@ -200,7 +200,9 @@ teardown() {
     grep -q '\-Server' "$tpl"
 }
 
-@test "Caddyfile template uses PQ key exchange" {
+@test "Caddyfile template uses PQ-only key exchange and explicit bind address" {
     local tpl="$SCRIPTS_DIR/templates/Caddyfile.open.tpl"
-    grep -q 'x25519mlkem768' "$tpl"
+    grep -q 'bind \${LISTEN_IP}' "$tpl"
+    grep -q 'curves x25519mlkem768$' "$tpl"
+    ! grep -q 'curves x25519mlkem768 x25519' "$tpl"
 }
